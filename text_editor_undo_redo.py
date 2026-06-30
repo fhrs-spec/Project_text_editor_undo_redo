@@ -5,7 +5,7 @@
   Mata Kuliah : Struktur Data
   Konsep      : Stack (LIFO — Last In, First Out)
   Library     : tkinter (GUI bawaan Python)
-  Author      : M Fharas Pratama/Aldi/zacky
+  Author      : M Fharas Pratama/Aldi Kruniawan/Ahmad Meizacky
 =============================================================
 
 PENJELASAN LOGIKA:

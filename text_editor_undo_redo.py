@@ -49,6 +49,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import filedialog
 import sys
+import os
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -136,12 +137,13 @@ class TextEditorApp:
         self.root.minsize(900, 600)
         self.root.configure(bg=self.C["bg_root"])
 
-        # Aktifkan DPI awareness di Windows agar tidak buram
-        try:
-            from ctypes import windll
-            windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
+        # PERBAIKAN: pemanggilan SetProcessDpiAwareness dobel dihapus dari
+        # sini. Sebelumnya dipanggil lagi di __init__ ini SETELAH root
+        # window sudah dibuat di blok __main__ — pemanggilan kedua ini
+        # tidak efektif (window sudah terlanjur dibuat) dan di Windows
+        # umumnya melempar exception yang cuma ditelan oleh `except: pass`.
+        # DPI awareness sudah cukup diatur SEKALI di blok __main__, sebelum
+        # tk.Tk() dipanggil.
 
         self.undo_stack = Stack(max_size=50)
         self.redo_stack = Stack(max_size=50)
@@ -149,6 +151,7 @@ class TextEditorApp:
         self._last_saved_text = ""
         self._is_undoredo = False
         self._placeholder_active = False
+        self._backspace_streak = False  # BARU: lacak rangkaian backspace/delete beruntun
 
         self._setup_fonts()
         self._build_ui()
@@ -457,7 +460,7 @@ class TextEditorApp:
         self._ss(inner)
         self.lbl_lines   = self._si(inner, "Baris: 1")
         self._ss(inner)
-        self.lbl_history = self._si(inner, "Riwayat: 1 state")
+        self.lbl_history = self._si(inner, "Total Stack: 1 state")
         self._ss(inner)
         self.lbl_status  = self._si(inner, "Siap", fg=self.C["accent_green"])
 
@@ -483,15 +486,26 @@ class TextEditorApp:
 
     # ── Logika Inti ─────────────────────────────────────────────
     def _get_text(self):
+        # PERBAIKAN: kalau placeholder sedang tampil, konten "asli" dianggap
+        # kosong. Sebelumnya fungsi ini ikut membaca teks placeholder,
+        # sehingga bisa ter-push ke undo/redo stack atau tersimpan ke file.
+        if self._placeholder_active:
+            return ""
         return self.text_area.get("1.0", tk.END)[:-1]
 
     def _set_text(self, text):
         self._is_undoredo = True
         self.text_area.config(fg=self.C["text_main"])
         self._placeholder_active = False
+        self._backspace_streak = False  # reset rangkaian backspace setiap kali state diganti programatis
         self.text_area.delete("1.0", tk.END)
         self.text_area.insert("1.0", text)
         self._is_undoredo = False
+        # Kalau hasil undo/redo/clear membuat editor kosong dan editor
+        # sedang tidak fokus, tampilkan lagi hint placeholder-nya supaya
+        # tidak muncul kotak kosong tanpa petunjuk.
+        if text == "" and self.root.focus_get() != self.text_area:
+            self._show_placeholder()
 
     # Karakter yang dianggap "tanda baca" sebagai pemicu penyimpanan stack
     _PUNCTUATION = set(".,!?;:\"'()[]{}-/\\")
@@ -523,6 +537,19 @@ class TextEditorApp:
         self.root.after_idle(self._update_statusbar)
 
         if not self._is_trigger_key(event):
+            # Karakter biasa mengetuk mengakhiri rangkaian backspace (jika ada)
+            self._backspace_streak = False
+            return
+
+        is_delete_key = event.keysym in ("BackSpace", "Delete")
+
+        # PERBAIKAN: sebelumnya SETIAP backspace/delete dianggap aksi
+        # terpisah (push ke stack satu per satu), sehingga undo saat
+        # mengetik terasa "per kata" tapi undo saat menghapus terasa
+        # "per huruf" — tidak konsisten. Sekarang, selama backspace/delete
+        # ditekan BERUNTUN, hanya backspace PERTAMA yang memicu push;
+        # sisanya digabung jadi satu aksi undo yang sama.
+        if is_delete_key and self._backspace_streak:
             return
 
         # Simpan STATE SEBELUM tombol pemicu ini diproses oleh widget Text,
@@ -537,10 +564,14 @@ class TextEditorApp:
             self._update_buttons()
             self._set_status("Tersimpan ke stack ✓", self.C["accent_green"])
 
+        self._backspace_streak = is_delete_key
+
     def _on_text_change(self, event=None):
         # Dipakai untuk event non-keyboard (mis. ButtonRelease/klik mouse)
         if self._is_undoredo or self._placeholder_active:
             return
+        # Klik mouse memindahkan kursor -> anggap rangkaian backspace usai
+        self._backspace_streak = False
         self._update_statusbar()
 
     def do_undo(self):
@@ -574,14 +605,15 @@ class TextEditorApp:
     def clear_all(self):
         if self._placeholder_active or self._get_text() == "":
             return
+        # PERBAIKAN: sebelumnya fungsi ini push ke undo_stack DUA KALI
+        # (state lama tersimpan + state saat ini), sehingga satu klik
+        # "Hapus Semua" butuh dua kali Undo untuk kembali normal.
+        # Sekarang cukup satu push: state tepat sebelum dihapus.
         current = self._get_text()
-        if current != self._last_saved_text:
-            self.undo_stack.push(self._last_saved_text)
-            self.redo_stack.clear()
-        self._set_text("")
-        self._last_saved_text = ""
         self.undo_stack.push(current)
         self.redo_stack.clear()
+        self._set_text("")
+        self._last_saved_text = ""
         self._refresh_stack_display()
         self._update_buttons()
         self._update_statusbar()
@@ -596,6 +628,12 @@ class TextEditorApp:
         self._set_status("Teks disalin ke clipboard ✓", self.C["accent_green"])
 
     def save_file(self, event=None):
+        # PERBAIKAN: sebelumnya tidak ada pengecekan placeholder di sini,
+        # jadi kalau user klik "Simpan"/Ctrl+S tanpa pernah mengetik apa
+        # pun, teks hint placeholder ikut tersimpan ke file.
+        if self._placeholder_active:
+            self._set_status("Tidak ada teks untuk disimpan", self.C["accent_red"])
+            return
         t = self._get_text()
         path = filedialog.asksaveasfilename(
             defaultextension=".txt",
@@ -605,7 +643,7 @@ class TextEditorApp:
         if path:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(t)
-            self._set_status(f"Tersimpan: {path.split('/')[-1].split(chr(92))[-1]}", self.C["accent_green"])
+            self._set_status(f"Tersimpan: {os.path.basename(path)}", self.C["accent_green"])
 
     # ── Refresh Tampilan Stack ───────────────────────────────────
     def _refresh_stack_display(self):
@@ -687,7 +725,7 @@ class TextEditorApp:
         self.lbl_words.config(text=f"Kata: {len(text.split()) if text.strip() else 0}")
         self.lbl_lines.config(text=f"Baris: {text.count(chr(10)) + 1 if text else 1}")
         total = self.undo_stack.size() + self.redo_stack.size()
-        self.lbl_history.config(text=f"Riwayat: {total} state")
+        self.lbl_history.config(text=f"Total Stack: {total} state")
 
     def _set_status(self, text, color=None):
         self.lbl_status.config(text=text, fg=color or self.C["accent_green"])
